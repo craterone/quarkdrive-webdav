@@ -113,6 +113,10 @@ struct Opt {
     /// Set to 0 to wait indefinitely. Defaults to 280 seconds.
     #[arg(long, env = "UPLOAD_WAIT_TIMEOUT", default_value = "280")]
     upload_wait_timeout: u64,
+
+    /// 上传临时文件存放目录路径，默认使用 /tmp
+    #[arg(long, env = "UPLOAD_TEMP_FILE_PATH", default_value = "/tmp")]
+    upload_temp_file_path: PathBuf,
 }
 
 #[derive(Subcommand, Debug)]
@@ -196,6 +200,7 @@ async fn main() -> anyhow::Result<()> {
         .set_skip_upload_same_size(opt.skip_upload_same_size)
         .set_prefer_http_download(opt.prefer_http_download)
         .set_upload_wait_timeout(opt.upload_wait_timeout)
+        .set_upload_temp_file_path(opt.upload_temp_file_path)
         .set_chunk_cache_bytes(opt.chunk_cache_mb * 1024 * 1024);
     let cache = Arc::new(fs.dir_cache.clone());
     start_periodic_invalidate(cache.clone(), opt.refresh_cache_secs_interval);
@@ -256,5 +261,27 @@ async fn handle_signals(mut signals: Signals, dir_cache: Arc<Cache>) {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_upload_temp_file_path_default() {
+        let opt = Opt::try_parse_from(["quarkdrive-webdav"]).unwrap();
+        assert_eq!(opt.upload_temp_file_path, PathBuf::from("/tmp"));
+    }
+
+    #[test]
+    fn test_upload_temp_file_path_custom() {
+        let opt = Opt::try_parse_from([
+            "quarkdrive-webdav",
+            "--upload-temp-file-path",
+            "/var/tmp/quark",
+        ])
+        .unwrap();
+        assert_eq!(opt.upload_temp_file_path, PathBuf::from("/var/tmp/quark"));
     }
 }

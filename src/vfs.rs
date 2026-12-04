@@ -47,6 +47,7 @@ pub struct QuarkDriveFileSystem {
     skip_upload_same_size: bool,
     prefer_http_download: bool,
     upload_wait_timeout: u64,
+    upload_temp_file_path: PathBuf,
 }
 
 impl QuarkDriveFileSystem {
@@ -71,6 +72,7 @@ impl QuarkDriveFileSystem {
             skip_upload_same_size: false,
             prefer_http_download: false,
             upload_wait_timeout: 280,
+            upload_temp_file_path: PathBuf::from("/tmp"),
         })
     }
 
@@ -110,6 +112,12 @@ impl QuarkDriveFileSystem {
 
     pub fn set_upload_wait_timeout(&mut self, upload_wait_timeout: u64) -> &mut Self {
         self.upload_wait_timeout = upload_wait_timeout;
+        self
+    }
+
+    /// 设置上传临时文件存放目录路径
+    pub fn set_upload_temp_file_path(&mut self, upload_temp_file_path: PathBuf) -> &mut Self {
+        self.upload_temp_file_path = upload_temp_file_path;
         self
     }
     fn list_uploading_files(&self, parent_file_path: &str) -> Vec<QuarkFile> {
@@ -702,17 +710,26 @@ impl QuarkDavFile {
         }
     }
 
+    /// 根据配置的临时目录生成上传临时文件路径
+    fn build_temp_file_path(&self) -> String {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        self.fs
+            .upload_temp_file_path
+            .join(format!("{}_{}", timestamp, self.file.file_name))
+            .to_string_lossy()
+            .into_owned()
+    }
+
     async fn prepare_for_upload(&mut self) -> Result<bool, FsError> {
         if self.upload_state.is_finished {
             return Ok(false);
         }
         if !self.upload_state.is_uploading {
             self.upload_state.is_uploading = true;
-            let timestamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis();
-            self.upload_state.temp_file_path = format!("/tmp/{}_{}", timestamp, self.file.file_name);
+            self.upload_state.temp_file_path = self.build_temp_file_path();
         }
         Ok(true)
     }
@@ -1048,11 +1065,12 @@ impl QuarkDavFile {
             self.after_flush().await?;
             return Ok(());
         }
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        self.upload_state.temp_file_path = format!("./temp/{}_{}", timestamp, self.file.file_name);
+        self.upload_state.temp_file_path = self.build_temp_file_path();
+        if let Some(parent) = std::path::Path::new(&self.upload_state.temp_file_path).parent() {
+            if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                error!("create_dir_all failed: {}, path: {:?}", e, parent);
+            }
+        }
 
         // 创建一个空白文件txt
         let empty_file_content = b"";
@@ -1557,5 +1575,45 @@ mod tests {
         let url = "https://example.com/file?Expires=not_a_number";
         // Non-numeric Expires should not cause a panic, returns false
         assert!(!is_url_expired(url));
+    }
+
+    #[test]
+    fn test_build_temp_file_path_default_and_custom() {
+        let drive = QuarkDrive::new(crate::drive::DriveConfig {
+            api_base_url: "https://drive.quark.cn".to_string(),
+            cookie: Arc::new(DashMap::new()),
+        })
+        .unwrap();
+
+        let fs_default = QuarkDriveFileSystem::new(drive.clone(), "/".to_string(), 100, 60).unwrap();
+        let mut quark_file = QuarkFile::new_root();
+        quark_file.file_name = "demo.mp4".to_string();
+
+        let dav_file_default = QuarkDavFile::new(
+            fs_default,
+            quark_file.clone(),
+            "0".to_string(),
+            PathBuf::from("/"),
+            0,
+            None,
+        );
+        let default_path = dav_file_default.build_temp_file_path();
+        assert!(default_path.starts_with("/tmp/"));
+        assert!(default_path.ends_with("_demo.mp4"));
+
+        let mut fs_custom = QuarkDriveFileSystem::new(drive, "/".to_string(), 100, 60).unwrap();
+        fs_custom.set_upload_temp_file_path(PathBuf::from("/data/upload_tmp/"));
+        let dav_file_custom = QuarkDavFile::new(
+            fs_custom,
+            quark_file,
+            "0".to_string(),
+            PathBuf::from("/"),
+            0,
+            None,
+        );
+        let custom_path = dav_file_custom.build_temp_file_path();
+        assert!(custom_path.starts_with("/data/upload_tmp/"));
+        assert!(!custom_path.starts_with("/data/upload_tmp//"));
+        assert!(custom_path.ends_with("_demo.mp4"));
     }
 }
