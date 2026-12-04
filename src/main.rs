@@ -19,6 +19,7 @@ use vfs::QuarkDriveFileSystem;
 use webdav::WebDavServer;
 
 mod cache;
+mod log_writer;
 mod prefetch;
 mod drive;
 mod vfs;
@@ -88,6 +89,9 @@ struct Opt {
     /// Enable debug log
     #[arg(long)]
     debug: bool,
+    /// 日志文件路径；指定后日志将输出到该文件，单文件最大 30MB，超出后自动覆盖旧日志
+    #[arg(long, env = "LOG_FILE")]
+    log_file: Option<PathBuf>,
     /// Disable self auto upgrade
     #[arg(long)]
     no_self_upgrade: bool,
@@ -161,10 +165,18 @@ async fn main() -> anyhow::Result<()> {
             unsafe { env::set_var("RUST_LOG", "quarkdrive_webdav=info,reqwest=warn"); }
         }
     }
-    tracing_subscriber::fmt()
+    let fmt_builder = tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
-        .with_timer(tracing_subscriber::fmt::time::time())
-        .init();
+        .with_timer(tracing_subscriber::fmt::time::time());
+    if let Some(ref log_path) = opt.log_file {
+        let writer = log_writer::RotatingFileMakeWriter::new(
+            log_path,
+            log_writer::MAX_LOG_FILE_SIZE,
+        )?;
+        fmt_builder.with_ansi(false).with_writer(writer).init();
+    } else {
+        fmt_builder.init();
+    }
 
     let cookie_str = opt.quark_cookie.unwrap_or_else(||{ 
         panic!("QUARK_COOKIE must be specified. Please set it in the environment or use --quark-cookie option.");
@@ -283,5 +295,25 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(opt.upload_temp_file_path, PathBuf::from("/var/tmp/quark"));
+    }
+
+    #[test]
+    fn test_log_file_default_is_none() {
+        let opt = Opt::try_parse_from(["quarkdrive-webdav"]).unwrap();
+        assert_eq!(opt.log_file, None);
+    }
+
+    #[test]
+    fn test_log_file_custom_path() {
+        let opt = Opt::try_parse_from([
+            "quarkdrive-webdav",
+            "--log-file",
+            "/var/log/quarkdrive-webdav.log",
+        ])
+        .unwrap();
+        assert_eq!(
+            opt.log_file,
+            Some(PathBuf::from("/var/log/quarkdrive-webdav.log"))
+        );
     }
 }
