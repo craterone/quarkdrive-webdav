@@ -62,12 +62,20 @@ struct Opt {
     /// Directory entries cache expiration time in seconds
     #[arg(long, default_value = "600")]
     cache_ttl: u64,
-    /// 分块预取缓存的上限（MB）。见 prefetch.rs：播放器每隔十几秒换一条连接，
-    /// 缓存配合单飞去重让新连接能命中上一条已经拉回（或在途）的块，实测把上游
-    /// 放大比从 1.91× 压到 1.41×。
-    /// 内存换带宽——远程播放（受家宽上行限制）时这笔买卖尤其划算。
-    #[arg(long, env = "CHUNK_CACHE_MB", default_value = "128")]
-    chunk_cache_mb: u64,
+    /// 分块预取缓存的上限（MB）。未指定时按系统内存自动选择（<1 GiB 为 64 MB，否则 128 MB）。
+    /// 见 prefetch.rs：播放器每隔十几秒换一条连接，缓存配合单飞去重让新连接能命中上一条
+    /// 已经拉回（或在途）的块，实测把上游放大比从 1.91× 压到 1.41×。
+    #[arg(long, env = "CHUNK_CACHE_MB")]
+    chunk_cache_mb: Option<u64>,
+    /// 预取分块大小（MB）；未指定时按系统内存自动选择（<1 GiB 为 8 MB，否则 16 MB）
+    #[arg(long, env = "PREFETCH_CHUNK_MB")]
+    prefetch_chunk_mb: Option<u64>,
+    /// 预取窗口深度（同时预排的块数）；未指定时默认为 4
+    #[arg(long, env = "PREFETCH_AHEAD")]
+    prefetch_ahead: Option<usize>,
+    /// 预取全局最大并发下载数；未指定时按系统内存自动选择（<1 GiB 为 ahead，否则 ahead*2）
+    #[arg(long, env = "PREFETCH_MAX_DOWNLOADS")]
+    prefetch_max_downloads: Option<usize>,
     /// Root directory path
     #[arg(long, env = "WEBDAV_ROOT", default_value = "/")]
     root: String,
@@ -204,6 +212,23 @@ async fn main() -> anyhow::Result<()> {
         (None, None) => None,
         _ => bail!("tls-cert and tls-key must be specified together."),
     };
+    let mem_total = prefetch::read_mem_total_bytes();
+    let r = prefetch::resolve(
+        mem_total,
+        opt.prefetch_chunk_mb,
+        opt.prefetch_ahead,
+        opt.prefetch_max_downloads,
+        opt.chunk_cache_mb,
+    );
+    info!(
+        mem_total_mb = mem_total.map(|b| b / (1024 * 1024)),
+        chunk_mb = r.chunk_mb,
+        ahead = r.ahead,
+        max_downloads = r.max_downloads,
+        cache_mb = r.cache_mb,
+        est_peak_mb = r.cache_mb.saturating_add((r.max_downloads as u64).saturating_mul(r.chunk_mb)),
+        "prefetch config resolved"
+    );
     let drive = QuarkDrive::new(drive_config)?;
     let mut fs = QuarkDriveFileSystem::new(drive, opt.root, opt.cache_size, opt.cache_ttl)?;
     fs.set_no_trash(opt.no_trash)
@@ -213,7 +238,12 @@ async fn main() -> anyhow::Result<()> {
         .set_prefer_http_download(opt.prefer_http_download)
         .set_upload_wait_timeout(opt.upload_wait_timeout)
         .set_upload_temp_file_path(opt.upload_temp_file_path)
-        .set_chunk_cache_bytes(opt.chunk_cache_mb * 1024 * 1024);
+        .set_chunk_cache_bytes(r.cache_mb.saturating_mul(1024 * 1024))
+        .set_prefetch_config(prefetch::PrefetchConfig::new(
+            r.chunk_mb.saturating_mul(1024 * 1024),
+            r.ahead,
+            r.max_downloads,
+        ));
     let cache = Arc::new(fs.dir_cache.clone());
     start_periodic_invalidate(cache.clone(), opt.refresh_cache_secs_interval);
     let fs_for_browser = fs.clone();
@@ -315,5 +345,17 @@ mod tests {
             opt.log_file,
             Some(PathBuf::from("/var/log/quarkdrive-webdav.log"))
         );
+    }
+
+    #[test]
+    fn test_chunk_cache_mb_default_is_none() {
+        let opt = Opt::try_parse_from(["quarkdrive-webdav"]).unwrap();
+        assert_eq!(opt.chunk_cache_mb, None);
+    }
+
+    #[test]
+    fn test_prefetch_chunk_mb_custom() {
+        let opt = Opt::try_parse_from(["quarkdrive-webdav", "--prefetch-chunk-mb", "4"]).unwrap();
+        assert_eq!(opt.prefetch_chunk_mb, Some(4));
     }
 }

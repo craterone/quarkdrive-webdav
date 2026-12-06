@@ -20,10 +20,14 @@
 // 维持 `AHEAD` 个 in-flight 的分块请求，`read_bytes` 从最前面那块里切片返回，
 // 消费掉一块就补一块。播放器顺序读时窗口一直往前滚；seek 时窗口整个丢掉重建。
 //
-// 两个实测出来的常数，别随手调：
+// 两个默认常数来自实测，同时也支持按设备内存档位和启动参数覆盖：
 //
-//   CHUNK = 16 MB   再小则请求数上去、每次 TTFB 的占比变大
-//   AHEAD = 4       实测 8 并发反而掉到 62 Mbps（对端开始限流），4 是拐点
+//   DEFAULT_CHUNK = 16 MB   再小则请求数上去、每次 TTFB 的占比变大
+//   DEFAULT_AHEAD = 4       实测 8 并发反而掉到 62 Mbps（对端开始限流），4 是拐点
+//
+// 低内存设备（MemTotal < 1 GiB，例如 461 MB 的路由器/盒子）会自动降到低内存档
+// （8 MB 分块、4 并发下载上限、64 MB 分块缓存），避免在途分块与缓存叠加触发 OOM；
+// 正常内存设备保持 16 MB / 4 / 8 / 128 MB，所有参数均可通过命令行或环境变量覆盖。
 //
 // ## 一个刻意的简化
 //
@@ -33,19 +37,105 @@
 // ---------------------------------------------------------------------------
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use bytes::Bytes;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::drive::QuarkDrive;
 
-/// 一块多大。见文件头：16 MB 是实测的拐点。
-pub const CHUNK: u64 = 16 * 1024 * 1024;
-/// 同时在途几块。**不是越大越好**，8 并发实测反而更慢。
-pub const AHEAD: usize = 4;
+/// 默认分块大小：16 MB 是实测吞吐拐点。
+pub const DEFAULT_CHUNK: u64 = 16 * 1024 * 1024;
+/// 默认预取窗口深度。**不是越大越好**，8 并发实测反而更慢。
+pub const DEFAULT_AHEAD: usize = 4;
 /// 块缓存的默认上限。见 `set_chunk_cache_bytes`。
 pub const DEFAULT_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+
+const MIN_CHUNK_BYTES: u64 = 1024 * 1024;
+const LOW_MEM_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// 预取器运行时配置：分块大小、窗口深度以及全局并发下载信号量。
+///
+/// 信号量由上层文件系统共享，用于限制所有存活或已丢弃窗口在途拉块的总并发数，
+/// 防止快速连续 seek 攒出过多并发请求触发限流或 OOM。
+#[derive(Clone)]
+pub struct PrefetchConfig {
+    pub chunk: u64,
+    pub ahead: usize,
+    pub slots: Arc<Semaphore>,
+}
+
+impl PrefetchConfig {
+    /// 构造预取配置；分块至少 1 MiB，窗口深度与最大并发下载数至少为 1。
+    pub fn new(chunk: u64, ahead: usize, max_downloads: usize) -> Self {
+        Self {
+            chunk: chunk.max(MIN_CHUNK_BYTES),
+            ahead: ahead.max(1),
+            slots: Arc::new(Semaphore::new(max_downloads.max(1))),
+        }
+    }
+}
+
+impl Default for PrefetchConfig {
+    fn default() -> Self {
+        Self::new(DEFAULT_CHUNK, DEFAULT_AHEAD, DEFAULT_AHEAD * 2)
+    }
+}
+
+/// 结合系统内存与用户显式参数解析出的预取档位（单位：MB / 条数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedPrefetch {
+    pub chunk_mb: u64,
+    pub ahead: usize,
+    pub max_downloads: usize,
+    pub cache_mb: u64,
+}
+
+/// 从 `/proc/meminfo` 内容中解析 `MemTotal`（返回字节数）。
+pub fn parse_mem_total_bytes(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        return kb.checked_mul(1024);
+    }
+    None
+}
+
+/// 读取宿主机 `/proc/meminfo` 中的总内存（字节数）；非 Linux 或读取失败返回 `None`。
+pub fn read_mem_total_bytes() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| parse_mem_total_bytes(&s))
+}
+
+/// 根据总内存与用户显式配置计算最终生效的预取参数。
+///
+/// 当 `mem_total` 小于 1 GiB 时启用低内存默认档（chunk=8MB, ahead=4, max_downloads=ahead, cache=64MB），
+/// 否则沿用标准默认档（chunk=16MB, ahead=4, max_downloads=ahead*2, cache=128MB）。
+/// 用户显式传入的参数始终优先。
+pub fn resolve(
+    mem_total: Option<u64>,
+    chunk_mb: Option<u64>,
+    ahead: Option<usize>,
+    max_downloads: Option<usize>,
+    cache_mb: Option<u64>,
+) -> ResolvedPrefetch {
+    let low_mem = mem_total.is_some_and(|m| m < LOW_MEM_THRESHOLD_BYTES);
+    let chunk_mb = chunk_mb.unwrap_or(if low_mem { 8 } else { 16 });
+    let ahead = ahead.unwrap_or(DEFAULT_AHEAD);
+    let max_downloads = max_downloads.unwrap_or(if low_mem { ahead } else { ahead * 2 });
+    let cache_mb = cache_mb.unwrap_or(if low_mem { 64 } else { 128 });
+    ResolvedPrefetch {
+        chunk_mb,
+        ahead,
+        max_downloads,
+        cache_mb,
+    }
+}
 
 /// 已拉回的块，按 (fid, 块号) 共享。
 ///
@@ -60,7 +150,7 @@ pub type ChunkCache = moka::future::Cache<(String, u64), Bytes>;
 
 /// 建一个按**字节数**限容的块缓存。
 ///
-/// 用 weigher 而不是条数：块大小虽然名义上是 CHUNK，但文件最后一块会被截断，
+/// 用 weigher 而不是条数：块大小虽然名义上是 `cfg.chunk`，但文件最后一块会被截断，
 /// 按条数算会低估占用。
 pub fn new_chunk_cache(max_bytes: u64) -> ChunkCache {
     moka::future::Cache::builder()
@@ -69,20 +159,6 @@ pub fn new_chunk_cache(max_bytes: u64) -> ChunkCache {
         // 直链本身几十分钟就过期，块留得比它久没有意义。
         .time_to_live(std::time::Duration::from_secs(300))
         .build()
-}
-
-/// 全局在途分块下载的上限。
-///
-/// 窗口被丢弃时**不再 abort 在途任务**（见 `Drop`），所以理论上快速连续 seek 会
-/// 攒出很多孤儿任务。这个信号量是那件事的兜底：不管有多少个窗口活着或死了，同时
-/// 真正在打夸克的分块请求不超过这个数。
-///
-/// 8 = AHEAD 的两倍：允许「上一个窗口正在收尾」和「新窗口已经启动」短暂重叠，
-/// 但不允许再多——夸克是按连接维度限速的。
-static DOWNLOAD_SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-
-fn slots() -> &'static tokio::sync::Semaphore {
-    DOWNLOAD_SLOTS.get_or_init(|| tokio::sync::Semaphore::new(AHEAD * 2))
 }
 
 /// 一块的取回任务：块号 + 它的 JoinHandle。
@@ -97,6 +173,7 @@ pub struct Prefetcher {
     /// 文件 id。缓存键的一半——直链会换，fid 不会。
     fid: String,
     cache: ChunkCache,
+    cfg: PrefetchConfig,
     /// 文件总长。最后一块要按它截断，否则会向上游要超出文件末尾的 range。
     size: u64,
     /// 在途的块，按块号升序。
@@ -115,15 +192,18 @@ impl Prefetcher {
         cache: ChunkCache,
         size: u64,
         pos: u64,
+        cfg: PrefetchConfig,
     ) -> Self {
+        let next_index = pos / cfg.chunk;
         let mut p = Self {
             drive,
             url,
             fid,
             cache,
+            cfg,
             size,
             inflight: VecDeque::new(),
-            next_index: pos / CHUNK,
+            next_index,
             ready: None,
         };
         p.fill();
@@ -140,7 +220,7 @@ impl Prefetcher {
         if self.url != url {
             return false;
         }
-        let want = pos / CHUNK;
+        let want = pos / self.cfg.chunk;
         let front = self
             .ready
             .as_ref()
@@ -152,19 +232,20 @@ impl Prefetcher {
         }
     }
 
-    /// 把窗口补满到 `AHEAD` 块。
+    /// 把窗口补满到 `cfg.ahead` 块。
     fn fill(&mut self) {
-        while self.inflight.len() < AHEAD {
+        while self.inflight.len() < self.cfg.ahead {
             let index = self.next_index;
-            let start = index * CHUNK;
+            let start = index * self.cfg.chunk;
             if start >= self.size {
                 break; // 文件末尾，不再排
             }
             // 最后一块按文件长度截断：向上游要超出末尾的 range 会拿到 416。
-            let len = std::cmp::min(CHUNK, self.size - start) as usize;
+            let len = std::cmp::min(self.cfg.chunk, self.size - start) as usize;
             let drive = self.drive.clone();
             let url = self.url.clone();
             let cache = self.cache.clone();
+            let slots = self.cfg.slots.clone();
             let key = (self.fid.clone(), index);
             /*
                 缓存查询放在**任务内部**，不在这里同步查。
@@ -189,7 +270,7 @@ impl Prefetcher {
                     .try_get_with(key, async move {
                         // 名额在这里要，不在外面：命中或搭车的任务根本不打网络，
                         // 不该占坑。
-                        let _permit = slots()
+                        let _permit = slots
                             .acquire()
                             .await
                             .map_err(|e| anyhow::anyhow!("semaphore closed: {e}"))?;
@@ -215,7 +296,7 @@ impl Prefetcher {
     /// 要下一段，所以短读是合法的，而且正是我们想要的：它让「一次读」永远不跨块，
     /// 窗口的推进就变成了一件确定的事。
     pub async fn read(&mut self, pos: u64, count: usize) -> Option<Bytes> {
-        let want = pos / CHUNK;
+        let want = pos / self.cfg.chunk;
 
         // 丢掉所有落在目标块之前的块（顺序播放时这里每次丢一块）。
         loop {
@@ -244,7 +325,7 @@ impl Prefetcher {
         }
 
         let (index, data) = self.ready.as_ref()?;
-        let offset = (pos - index * CHUNK) as usize;
+        let offset = (pos - index * self.cfg.chunk) as usize;
         if offset >= data.len() {
             return None;
         }
@@ -265,7 +346,7 @@ impl Drop for Prefetcher {
     /// 已经跑完的块；换成单飞之后才降到 1.41×。
     ///
     /// 改成让它们跑完之后，那几块会进缓存，下一条连接直接命中。连接数的兜底交给
-    /// `DOWNLOAD_SLOTS`——用信号量限并发，比用 abort 限并发精确得多，也不会误伤
+    /// `PrefetchConfig::slots`——用信号量限并发，比用 abort 限并发精确得多，也不会误伤
     /// 马上就要用到的数据。
     fn drop(&mut self) {
         // 故意不 abort：让它们跑完，结果进共享缓存。
@@ -275,6 +356,100 @@ impl Drop for Prefetcher {
         // （1.91× → 2.16×），因为进缓存的只有已完成的块。
         //
         // 放它们跑完之后，下一条连接（播放器十几秒就换一条）能直接命中。并发的
-        // 兜底交给 DOWNLOAD_SLOTS，不靠 abort。
+        // 兜底交给 `PrefetchConfig::slots` 信号量，不靠 abort。
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_mem_total_bytes_valid() {
+        let meminfo = "\
+MemTotal:         472268 kB
+MemFree:          265318 kB
+MemAvailable:     262554 kB
+";
+        assert_eq!(parse_mem_total_bytes(meminfo), Some(472268 * 1024));
+    }
+
+    #[test]
+    fn test_parse_mem_total_bytes_missing() {
+        let meminfo = "MemFree: 265318 kB\nCached: 38707 kB\n";
+        assert_eq!(parse_mem_total_bytes(meminfo), None);
+    }
+
+    #[test]
+    fn test_resolve_low_memory_profile() {
+        let r = resolve(Some(461 * 1024 * 1024), None, None, None, None);
+        assert_eq!(
+            r,
+            ResolvedPrefetch {
+                chunk_mb: 8,
+                ahead: 4,
+                max_downloads: 4,
+                cache_mb: 64,
+            }
+        );
+    }
+
+    #[test]
+    fn test_resolve_normal_memory_profile() {
+        let r = resolve(Some(2 * 1024 * 1024 * 1024), None, None, None, None);
+        assert_eq!(
+            r,
+            ResolvedPrefetch {
+                chunk_mb: 16,
+                ahead: 4,
+                max_downloads: 8,
+                cache_mb: 128,
+            }
+        );
+    }
+
+    #[test]
+    fn test_resolve_none_defaults_to_normal_profile() {
+        let r = resolve(None, None, None, None, None);
+        assert_eq!(
+            r,
+            ResolvedPrefetch {
+                chunk_mb: 16,
+                ahead: 4,
+                max_downloads: 8,
+                cache_mb: 128,
+            }
+        );
+    }
+
+    #[test]
+    fn test_resolve_explicit_overrides() {
+        let r = resolve(
+            Some(461 * 1024 * 1024),
+            Some(4),
+            Some(2),
+            None,
+            Some(32),
+        );
+        assert_eq!(
+            r,
+            ResolvedPrefetch {
+                chunk_mb: 4,
+                ahead: 2,
+                max_downloads: 2,
+                cache_mb: 32,
+            }
+        );
+
+        let r2 = resolve(None, Some(12), Some(3), Some(5), Some(96));
+        assert_eq!(
+            r2,
+            ResolvedPrefetch {
+                chunk_mb: 12,
+                ahead: 3,
+                max_downloads: 5,
+                cache_mb: 96,
+            }
+        );
     }
 }

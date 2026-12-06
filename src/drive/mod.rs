@@ -24,7 +24,7 @@ use reqwest::{
 use dav_server::fs::{DavDirEntry, DavMetaData, FsFuture, FsResult};
 
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use headers::Cookie;
 use moka::future::FutureExt;
@@ -107,7 +107,7 @@ impl QuarkDrive {
             +2 的余量给直链续期这类和下载并行的小请求。API 和上传走另一个 client，
             不受这里影响。
         */
-        let download_pool_size: usize = crate::prefetch::AHEAD + 2;
+        let download_pool_size: usize = crate::prefetch::DEFAULT_AHEAD + 2;
 
         let client = reqwest::Client::builder()
             .user_agent(UA)
@@ -420,7 +420,7 @@ impl QuarkDrive {
         use reqwest::header::RANGE;
         let cookie = self.resolve_cookies().await;
         let url = url.into_url()?;
-        let res = if let Some((start_pos, size)) = range {
+        let mut res = if let Some((start_pos, size)) = range {
             let end_pos = start_pos + size as u64 - 1;
             debug!(url = %url, start = start_pos, end = end_pos, "download file");
             let range = format!("bytes={}-{}", start_pos, end_pos);
@@ -436,7 +436,16 @@ impl QuarkDrive {
             self.download_client.get(url).send().await?.error_for_status()?
         };
         self.update_cookie_from_response(&res).await;
-        Ok(res.bytes().await?)
+        if let Some((_, size)) = range {
+            // 按已知 range 长度预分配缓冲区并流式写入，避免 res.bytes() 先攒帧再拷贝的 2 倍瞬时内存开销
+            let mut buf = BytesMut::with_capacity(size);
+            while let Some(chunk) = res.chunk().await? {
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(buf.freeze())
+        } else {
+            Ok(res.bytes().await?)
+        }
     }
 
     pub async fn remove_file(&self, file_id: &str, trash: bool) -> Result<()> {

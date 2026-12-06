@@ -39,6 +39,8 @@ pub struct QuarkDriveFileSystem {
     /// 已拉回的分块，按 (fid, 块号) 共享。见 prefetch.rs——**必须在这一层**，
     /// 因为 dav-server 每个请求都新建一个 DavFile，挂在句柄上会随连接一起丢掉。
     pub(crate) chunk_cache: crate::prefetch::ChunkCache,
+    /// 预取器运行时配置（分块大小、窗口深度与全局并发信号量）。
+    pub(crate) prefetch_cfg: crate::prefetch::PrefetchConfig,
     uploading: Arc<DashMap<String, Vec<QuarkFile>>>,
     pub(crate) root: PathBuf,
     no_trash: bool,
@@ -64,6 +66,7 @@ impl QuarkDriveFileSystem {
             drive,
             dir_cache,
             chunk_cache: crate::prefetch::new_chunk_cache(crate::prefetch::DEFAULT_CACHE_BYTES),
+            prefetch_cfg: crate::prefetch::PrefetchConfig::default(),
             uploading: Arc::new(DashMap::new()),
             root,
             no_trash: false,
@@ -82,6 +85,12 @@ impl QuarkDriveFileSystem {
     /// 公开面，为一个可选项去动它，所有调用方都得跟着改。
     pub fn set_chunk_cache_bytes(&mut self, bytes: u64) -> &mut Self {
         self.chunk_cache = crate::prefetch::new_chunk_cache(bytes);
+        self
+    }
+
+    /// 设置预取器运行时配置（分块大小、窗口深度与并发下载上限）。
+    pub fn set_prefetch_config(&mut self, cfg: crate::prefetch::PrefetchConfig) -> &mut Self {
+        self.prefetch_cfg = cfg;
         self
     }
 
@@ -1395,8 +1404,8 @@ impl DavFile for QuarkDavFile {
                 .unwrap_or(false);
             if !usable {
                 // 旧窗口在这里被 drop。它的 Drop **不** abort 在途请求：让它们跑完
-                // 进共享缓存，下一条连接能直接命中；并发上限由 prefetch.rs 里的
-                // DOWNLOAD_SLOTS 信号量兜底。见 Prefetcher 的 Drop 注释。
+                // 进共享缓存，下一条连接能直接命中；并发上限由 `PrefetchConfig::slots`
+                // 信号量兜底。见 Prefetcher 的 Drop 注释。
                 self.prefetch = Some(crate::prefetch::Prefetcher::new(
                     self.fs.drive.clone(),
                     url,
@@ -1404,6 +1413,7 @@ impl DavFile for QuarkDavFile {
                     self.fs.chunk_cache.clone(),
                     size,
                     pos,
+                    self.fs.prefetch_cfg.clone(),
                 ));
             }
 
