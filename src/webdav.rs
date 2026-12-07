@@ -47,7 +47,7 @@ impl WebDavServer {
         info!("listening on http://{}", listener.local_addr()?);
 
         loop {
-            let (tcp, _) = listener.accept().await?;
+            let (tcp, peer_addr) = listener.accept().await?;
             let io = TokioIo::new(tcp);
             let make_svc = make_svc.clone();
 
@@ -61,7 +61,19 @@ impl WebDavServer {
                     .serve_connection(io, service)
                     .await
                 {
-                    error!("HTTP serve error: {}", e);
+                    if is_client_disconnect(e.as_ref()) {
+                        debug!(
+                            peer = %peer_addr,
+                            error = %format_error_chain(e.as_ref()),
+                            "client disconnected before HTTP response completed"
+                        );
+                    } else {
+                        error!(
+                            peer = %peer_addr,
+                            "HTTP serve error: {}",
+                            format_error_chain(e.as_ref())
+                        );
+                    }
                 }
             });
         }
@@ -69,6 +81,50 @@ impl WebDavServer {
         // 循环会持续运行，实际不会到达这里
         Ok(())
     }
+}
+
+/// 拼接错误及其底层 `source()` 原因链，便于定位真实故障。
+fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut msg = err.to_string();
+    let mut current = err.source();
+    while let Some(source) = current {
+        msg.push_str(": ");
+        msg.push_str(&source.to_string());
+        current = source.source();
+    }
+    msg
+}
+
+/// 判断 HTTP 服务错误是否由客户端主动断开连接或提前中止请求引起。
+///
+/// 当外层 `hyper::Error` 标记为 `is_user()`（例如服务端响应流读取上游失败）时，
+/// 即使底层包含 IO 错误也不视作客户端断连，避免掩盖真实的服务端异常。
+fn is_client_disconnect(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = current {
+        if let Some(hyper_err) = e.downcast_ref::<hyper::Error>() {
+            if hyper_err.is_user() {
+                return false;
+            }
+            if hyper_err.is_incomplete_message() || hyper_err.is_canceled() {
+                return true;
+            }
+        }
+        if let Some(io_err) = e.downcast_ref::<io::Error>() {
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::UnexpectedEof
+            ) {
+                return true;
+            }
+        }
+        current = e.source();
+    }
+    false
 }
 
 #[derive(Clone)]
@@ -784,6 +840,181 @@ mod tests {
         assert!(should_add_digest(&Some("MD5;q=1, SHA-256".to_string())));
         assert!(!should_add_digest(&Some("sha-256".to_string())));
         assert!(!should_add_digest(&Some("sha-512".to_string())));
+    }
+
+    // --- 客户端断连判定与错误链格式化测试 ---
+
+    struct ChannelBody {
+        rx: tokio::sync::mpsc::Receiver<io::Result<bytes::Bytes>>,
+    }
+
+    impl hyper::body::Body for ChannelBody {
+        type Data = bytes::Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            match self.rx.poll_recv(cx) {
+                std::task::Poll::Ready(Some(Ok(data))) => {
+                    std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(data))))
+                }
+                std::task::Poll::Ready(Some(Err(err))) => std::task::Poll::Ready(Some(Err(err))),
+                std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    #[test]
+    fn test_is_client_disconnect_io_kinds() {
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let err = io::Error::from(kind);
+            assert!(is_client_disconnect(&err), "expected {:?} to be client disconnect", kind);
+        }
+
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::Other] {
+            let err = io::Error::new(kind, "server side failure");
+            assert!(!is_client_disconnect(&err), "expected {:?} not to be client disconnect", kind);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_serve_connection_client_disconnect_body_write() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client_io, server_io) = tokio::io::duplex(64);
+        let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<bytes::Bytes>>(4);
+        let rx_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(rx)));
+
+        let server_task = tokio::spawn(async move {
+            let svc = hyper::service::service_fn(move |_req: Request<hyper::body::Incoming>| {
+                let rx = rx_slot.lock().unwrap().take().expect("receiver already taken");
+                async move {
+                    Ok::<_, std::convert::Infallible>(Response::new(ChannelBody { rx }))
+                }
+            });
+
+            auto::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server_io), svc)
+                .await
+        });
+
+        // 附带流水线首字节，使 hyper 读缓冲非空从而跳过读端 EOF 抢先报错，
+        // 稳定复现响应体写入阶段因客户端断连触发的 BodyWrite 错误。
+        client_io
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\nG")
+            .await
+            .unwrap();
+        client_io.flush().await.unwrap();
+
+        // 逐字节读取到响应头结束，确保服务端已发送响应头且不会多读空后续缓冲区
+        let mut resp_head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp_head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client_io.read(&mut byte).await.unwrap();
+            assert!(n > 0, "unexpected EOF before response headers");
+            resp_head.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&resp_head).starts_with("HTTP/1.1 200"));
+
+        // 先发送超过 duplex(64) 缓冲区大小的响应体，使服务端进入写阻塞状态
+        tx.send(Ok(bytes::Bytes::from(vec![b'a'; 4096])))
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        // 模拟播放器或浏览器在读取部分内容后主动关闭连接
+        drop(client_io);
+
+        // 若服务端还在等待消费或继续推送数据，允许通道发送或自然结束
+        let _ = tx.send(Ok(bytes::Bytes::from(vec![b'b'; 256]))).await;
+        drop(tx);
+
+        let err = server_task.await.unwrap().expect_err("expected BodyWrite error");
+        assert_eq!(err.to_string(), "error writing a body to connection");
+        assert!(
+            is_client_disconnect(err.as_ref()),
+            "expected BodyWrite after client close to be classified as client disconnect: {}",
+            format_error_chain(err.as_ref())
+        );
+
+        let chain = format_error_chain(err.as_ref());
+        assert!(
+            chain.contains(": ") && chain.len() > "error writing a body to connection".len(),
+            "expected error chain to include underlying IO cause, got: {chain}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_serve_connection_user_body_error_not_treated_as_client_disconnect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client_io, server_io) = tokio::io::duplex(4096);
+        let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<bytes::Bytes>>(4);
+        let rx_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(rx)));
+
+        let server_task = tokio::spawn(async move {
+            let svc = hyper::service::service_fn(move |_req: Request<hyper::body::Incoming>| {
+                let rx = rx_slot.lock().unwrap().take().expect("receiver already taken");
+                async move {
+                    Ok::<_, std::convert::Infallible>(Response::new(ChannelBody { rx }))
+                }
+            });
+
+            auto::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server_io), svc)
+                .await
+        });
+
+        client_io
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        client_io.flush().await.unwrap();
+
+        // 上游/服务端 Body 流返回 BrokenPipe 错误（不应被误判为客户端断连）
+        tx.send(Ok(bytes::Bytes::from_static(b"hello")))
+            .await
+            .unwrap();
+        tx.send(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "upstream failed",
+        )))
+        .await
+        .unwrap();
+        drop(tx);
+
+        // 客户端保持连接并持续读取直到结束
+        let mut buf = [0u8; 256];
+        loop {
+            match client_io.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+
+        let err = server_task.await.unwrap().expect_err("expected user body error");
+        assert!(
+            !is_client_disconnect(err.as_ref()),
+            "server/upstream body error must not be treated as client disconnect: {}",
+            format_error_chain(err.as_ref())
+        );
+
+        let chain = format_error_chain(err.as_ref());
+        assert!(
+            chain.contains("upstream failed"),
+            "expected error chain to contain 'upstream failed', got: {chain}"
+        );
     }
 }
 
