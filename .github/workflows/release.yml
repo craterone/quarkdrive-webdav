@@ -14,14 +14,20 @@ on:
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        target:
-          - armv7-unknown-linux-musleabihf
-          - armv7-unknown-linux-gnueabihf
+        include:
+          - target: armv7-unknown-linux-musleabihf
+            os: ubuntu-latest
+            use_cross: true
+          - target: armv7-unknown-linux-gnueabihf
+            os: ubuntu-latest
+            use_cross: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            use_cross: false
 
     steps:
       - name: Checkout code
@@ -34,26 +40,63 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Rust Cache
+        if: ${{ !matrix.use_cross }}
+        uses: Swatinem/rust-cache@v2
+
       - name: Install cross
+        if: matrix.use_cross
         uses: taiki-e/install-action@v2
         with:
           tool: cross
 
       - name: Build with cross
+        if: matrix.use_cross
         run: cross build --release --target ${{ matrix.target }}
 
-      - name: Package
+      - name: Build with cargo
+        if: ${{ !matrix.use_cross }}
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
         run: |
-          mkdir dist
+          mkdir -p dist
           cp target/${{ matrix.target }}/release/quarkdrive-webdav dist/
           cd dist
           tar czf ../quarkdrive-webdav-${{ matrix.target }}.tar.gz *
 
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\quarkdrive-webdav.exe" -Destination "dist\"
+          Compress-Archive -Path "dist\*" -DestinationPath "quarkdrive-webdav-${{ matrix.target }}.zip" -Force
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: quarkdrive-webdav-${{ matrix.target }}.*
+
+  release:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
       - name: Upload Release Asset
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            quarkdrive-webdav-${{ matrix.target }}.tar.gz
+          files: artifacts/*
           body: ${{ github.event.inputs.release_body }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
