@@ -63,6 +63,12 @@ cargo install quarkdrive-webdav
 quarkdrive-webdav --quark-cookie '你的cookie' -U '用户名' -W '密码' -p 8080
 ```
 
+也可以通过文件传入 Cookie（避免在命令行参数或环境变量中直接暴露）：
+
+```bash
+quarkdrive-webdav --quark-cookie-file /path/to/cookie.txt -U '用户名' -W '密码' -p 8080
+```
+
 
 ## Docker 
 
@@ -92,7 +98,7 @@ services:
       - WEBDAV_AUTH_PASSWORD=admin
 ```
 
-其中，`QUARK_COOKIE` 环境变量为你的夸克云盘 `cookie`，`WEBDAV_AUTH_USER`
+其中，`QUARK_COOKIE` 环境变量为你的夸克云盘 `cookie`（也可以通过 `QUARK_COOKIE_FILE` 环境变量指定包含 `cookie` 的文件路径，例如配合 Docker secrets 或挂载文件使用），`WEBDAV_AUTH_USER`
 和 `WEBDAV_AUTH_PASSWORD` 为连接 WebDAV 服务的用户名和密码。
 
 

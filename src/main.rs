@@ -2,7 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::{Arc};
 use std::time::Duration;
-use anyhow::bail;
+use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
 use dashmap::DashMap;
 use dav_server::{memls::MemLs, DavHandler};
@@ -40,6 +40,9 @@ struct Opt {
     ///  drive client_secret
     #[arg(long, env = "QUARK_COOKIE")]
     quark_cookie: Option<String>,
+    /// 夸克网盘 Cookie 文件路径
+    #[arg(long, env = "QUARK_COOKIE_FILE")]
+    quark_cookie_file: Option<PathBuf>,
 
     /// WebDAV authentication username
     #[arg(short = 'U', long, env = "WEBDAV_AUTH_USER")]
@@ -186,15 +189,8 @@ async fn main() -> anyhow::Result<()> {
         fmt_builder.init();
     }
 
-    let cookie_str = opt.quark_cookie.unwrap_or_else(||{ 
-        panic!("QUARK_COOKIE must be specified. Please set it in the environment or use --quark-cookie option.");
-    });
-    let init_cookie = Arc::new(DashMap::new());
-    for pair in cookie_str.split(';') {
-        if let Some((k, v)) = pair.trim().split_once('=') {
-            init_cookie.insert(k.trim().to_string(), v.trim().to_string());
-        }
-    }
+    let cookie_str = resolve_quark_cookie(opt.quark_cookie, opt.quark_cookie_file)?;
+    let init_cookie = parse_cookies(&cookie_str)?;
     let drive_config = DriveConfig {
         api_base_url: "https://drive.quark.cn".to_string(),
         cookie: init_cookie,
@@ -293,6 +289,59 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 从命令行参数或文件解析夸克网盘 Cookie 字符串；两者互斥，均未提供时返回错误
+fn resolve_quark_cookie(
+    quark_cookie: Option<String>,
+    quark_cookie_file: Option<PathBuf>,
+) -> anyhow::Result<String> {
+    let inline_cookie = quark_cookie
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cookie_file = quark_cookie_file.filter(|p| !p.as_os_str().is_empty());
+
+    match (inline_cookie, cookie_file) {
+        (Some(_), Some(_)) => {
+            bail!("--quark-cookie and --quark-cookie-file cannot be specified together.");
+        }
+        (Some(cookie), None) => Ok(cookie),
+        (None, Some(path)) => {
+            let content = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read quark cookie file: {}", path.display()))?;
+            let normalized = content
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("; ");
+            if normalized.is_empty() {
+                bail!("quark cookie file is empty: {}", path.display());
+            }
+            Ok(normalized)
+        }
+        (None, None) => {
+            bail!("QUARK_COOKIE or QUARK_COOKIE_FILE must be specified. Please set it in the environment or use --quark-cookie / --quark-cookie-file option.");
+        }
+    }
+}
+
+/// 将分号分隔的 Cookie 字符串解析为键值映射
+fn parse_cookies(cookie_str: &str) -> anyhow::Result<Arc<DashMap<String, String>>> {
+    let init_cookie = Arc::new(DashMap::new());
+    for pair in cookie_str.split(';') {
+        if let Some((k, v)) = pair.trim().split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if !key.is_empty() {
+                init_cookie.insert(key.to_string(), val.to_string());
+            }
+        }
+    }
+    if init_cookie.is_empty() {
+        bail!("no valid cookie entries found in quark cookie.");
+    }
+    Ok(init_cookie)
+}
+
 #[cfg(unix)]
 async fn handle_signals(mut signals: Signals, dir_cache: Arc<Cache>) {
     while let Some(signal) = signals.next().await {
@@ -357,5 +406,101 @@ mod tests {
     fn test_prefetch_chunk_mb_custom() {
         let opt = Opt::try_parse_from(["quarkdrive-webdav", "--prefetch-chunk-mb", "4"]).unwrap();
         assert_eq!(opt.prefetch_chunk_mb, Some(4));
+    }
+
+    #[test]
+    fn test_quark_cookie_file_default_is_none() {
+        let opt = Opt::try_parse_from(["quarkdrive-webdav"]).unwrap();
+        assert_eq!(opt.quark_cookie_file, None);
+    }
+
+    #[test]
+    fn test_quark_cookie_file_custom_path() {
+        let opt = Opt::try_parse_from([
+            "quarkdrive-webdav",
+            "--quark-cookie-file",
+            "/etc/quarkdrive/cookie.txt",
+        ])
+        .unwrap();
+        assert_eq!(
+            opt.quark_cookie_file,
+            Some(PathBuf::from("/etc/quarkdrive/cookie.txt"))
+        );
+    }
+
+    #[test]
+    fn test_resolve_quark_cookie_inline() {
+        let cookie = resolve_quark_cookie(Some("  a=1; b=2 \n".to_string()), None).unwrap();
+        assert_eq!(cookie, "a=1; b=2");
+    }
+
+    #[test]
+    fn test_resolve_quark_cookie_from_file() {
+        let path = env::temp_dir().join(format!(
+            "quarkdrive_cookie_test_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, "# comment\n\n  __pus=abc; __kp=def \r\n__puus=ghi;\n").unwrap();
+        let res = resolve_quark_cookie(None, Some(path.clone()));
+        let _ = std::fs::remove_file(&path);
+        let cookie = res.unwrap();
+        assert_eq!(cookie, "__pus=abc; __kp=def; __puus=ghi;");
+        let parsed = parse_cookies(&cookie).unwrap();
+        assert_eq!(parsed.get("__pus").unwrap().value(), "abc");
+        assert_eq!(parsed.get("__kp").unwrap().value(), "def");
+        assert_eq!(parsed.get("__puus").unwrap().value(), "ghi");
+    }
+
+    #[test]
+    fn test_resolve_quark_cookie_empty_inline_falls_back_to_file() {
+        let path = env::temp_dir().join(format!(
+            "quarkdrive_cookie_fallback_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, "a=1; b=2\n").unwrap();
+        let res = resolve_quark_cookie(Some("   ".to_string()), Some(path.clone()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(res.unwrap(), "a=1; b=2");
+    }
+
+    #[test]
+    fn test_resolve_quark_cookie_rejects_both() {
+        let err = resolve_quark_cookie(
+            Some("a=1".to_string()),
+            Some(PathBuf::from("/tmp/cookie.txt")),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot be specified together"));
+    }
+
+    #[test]
+    fn test_resolve_quark_cookie_rejects_missing_both() {
+        let err = resolve_quark_cookie(None, None).unwrap_err();
+        assert!(err.to_string().contains("QUARK_COOKIE"));
+    }
+
+    #[test]
+    fn test_resolve_quark_cookie_rejects_empty_file() {
+        let path = env::temp_dir().join(format!(
+            "quarkdrive_cookie_empty_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, "  # only comment\n\n").unwrap();
+        let res = resolve_quark_cookie(None, Some(path.clone()));
+        let _ = std::fs::remove_file(&path);
+        assert!(res.unwrap_err().to_string().contains("empty"));
+    }
+
+    #[test]
+    fn test_resolve_quark_cookie_rejects_missing_file() {
+        let path = env::temp_dir().join("quarkdrive_nonexistent_cookie_file_12345.txt");
+        let err = resolve_quark_cookie(None, Some(path)).unwrap_err();
+        assert!(err.to_string().contains("failed to read quark cookie file"));
+    }
+
+    #[test]
+    fn test_parse_cookies_rejects_invalid_content() {
+        let err = parse_cookies("invalid_without_equals").unwrap_err();
+        assert!(err.to_string().contains("no valid cookie entries"));
     }
 }
